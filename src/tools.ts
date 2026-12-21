@@ -254,17 +254,22 @@ export function buildServer(userId: string): McpServer {
       if (a.title !== undefined) body.title = a.title;
       if (a.notes !== undefined) body.notes = a.notes === '' ? null : a.notes;
       if (a.due !== undefined) body.due = a.due === '' ? null : normaliseDue(a.due);
-      // An empty Deadline object is how the API clears a deadline.
-      if (a.deadline !== undefined) body.deadline = a.deadline === '' ? {} : toDeadline(a.deadline);
+      if (a.deadline) body.deadline = toDeadline(a.deadline);
       if (a.status !== undefined) {
         body.status = a.status;
         if (a.status === 'needsAction') body.completed = null;
       }
-      return slimTask(
-        await api.request('PATCH', `/lists/${encodeURIComponent(a.taskListId)}/tasks/${encodeURIComponent(a.taskId)}`, {
-          body,
-        }),
-      );
+      const path = `/lists/${encodeURIComponent(a.taskListId)}/tasks/${encodeURIComponent(a.taskId)}`;
+
+      if (a.deadline === '') {
+        // PATCH ignores an empty deadline; the API only clears it through tasks.update (PUT) with
+        // deadline: {}. PUT replaces the whole task, so start from the current one and apply the changes.
+        const current = await api.request('GET', path);
+        const merged: Record<string, unknown> = { ...current, ...body, deadline: {} };
+        for (const [k, v] of Object.entries(merged)) if (v === null) delete merged[k]; // omitted = cleared in PUT
+        return slimTask(await api.request('PUT', path, { body: merged }));
+      }
+      return slimTask(await api.request('PATCH', path, { body }));
     }),
   );
 
