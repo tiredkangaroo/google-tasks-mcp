@@ -29,6 +29,10 @@ MCP client ──/authorize──▶ this server ──redirect──▶ Google 
 
 `taskListId` defaults to `@default` everywhere.
 
+Tasks carry two dates, matching the Tasks API: `due` is the *scheduled* day (when you plan to do it / where it shows
+on the calendar) and `deadline` is the date it must be done by. Both are date-only (`YYYY-MM-DD`); pass `""` to
+`update_task` to clear either.
+
 ## Setup
 
 1. **Google Cloud**

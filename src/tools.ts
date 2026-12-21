@@ -9,6 +9,14 @@ const listId = z
   .default('@default')
   .describe('Task list ID. Use "@default" for the account\'s default list, or an ID from list_task_lists.');
 const taskId = z.string().describe('Task ID (from list_tasks)');
+const dueField = z
+  .string()
+  .describe(
+    'Scheduled date: the day the task is planned to be done / shown on the calendar ("YYYY-MM-DD" or RFC 3339). Not the deadline; use "deadline" for that.',
+  );
+const deadlineField = z
+  .string()
+  .describe('Deadline: the date by which the task must be completed, "YYYY-MM-DD". Not allowed on recurring tasks.');
 const rfc3339 = z
   .string()
   .describe('RFC 3339 timestamp, e.g. 2026-12-31T00:00:00Z. Google Tasks only stores the date part of due dates.');
@@ -34,6 +42,23 @@ function normaliseDue(due?: string) {
   return /^\d{4}-\d{2}-\d{2}$/.test(due) ? `${due}T00:00:00.000Z` : due;
 }
 
+const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
+
+/** "YYYY-MM-DD" -> the API's Deadline object ({ date: { year, month, day } }). */
+function toDeadline(date: string) {
+  if (!ISO_DATE.test(date)) throw new Error(`deadline must be "YYYY-MM-DD", got "${date}"`);
+  const [year, month, day] = date.split('-').map(Number);
+  return { date: { year, month, day } };
+}
+
+/** The API's Deadline object -> "YYYY-MM-DD" (undefined when unset). */
+function fromDeadline(d: any): string | undefined {
+  const date = d?.date;
+  if (!date?.year) return undefined;
+  const pad = (n: number) => String(n ?? 0).padStart(2, '0');
+  return `${String(date.year).padStart(4, '0')}-${pad(date.month)}-${pad(date.day)}`;
+}
+
 /** Fetch every page of a list endpoint, up to `limit` items. */
 async function collect(client: TasksClient, path: string, query: Record<string, any>, limit: number) {
   const items: any[] = [];
@@ -52,6 +77,7 @@ function slimTask(t: any) {
     title: t.title,
     status: t.status,
     due: t.due,
+    deadline: fromDeadline(t.deadline),
     notes: t.notes,
     parent: t.parent,
     position: t.position,
@@ -134,13 +160,13 @@ export function buildServer(userId: string): McpServer {
     {
       title: 'List tasks',
       description:
-        'List tasks in a task list. By default returns incomplete tasks only. Subtasks carry a "parent" field pointing at their parent task.',
+        'List tasks in a task list. By default returns incomplete tasks only. Each task has "due" (scheduled date) and "deadline" (date it must be done by). Subtasks carry a "parent" field pointing at their parent task. dueMin/dueMax filter on the scheduled date only; the API has no deadline filter.',
       inputSchema: {
         taskListId: listId,
         showCompleted: z.boolean().default(false).describe('Include completed tasks'),
         showHidden: z.boolean().default(false).describe('Include hidden (cleared) completed tasks'),
-        dueMin: rfc3339.optional().describe('Only tasks due on/after this time (RFC 3339)'),
-        dueMax: rfc3339.optional().describe('Only tasks due before this time (RFC 3339)'),
+        dueMin: rfc3339.optional().describe('Only tasks scheduled on/after this time (RFC 3339 or YYYY-MM-DD)'),
+        dueMax: rfc3339.optional().describe('Only tasks scheduled before this time (RFC 3339 or YYYY-MM-DD)'),
         updatedMin: rfc3339.optional().describe('Only tasks updated since this time (RFC 3339)'),
         limit: z.number().int().min(1).max(1000).default(100),
       },
@@ -172,7 +198,7 @@ export function buildServer(userId: string): McpServer {
       annotations: { readOnlyHint: true },
     },
     wrap(async ({ taskListId, taskId }: any) =>
-      api.request('GET', `/lists/${encodeURIComponent(taskListId)}/tasks/${encodeURIComponent(taskId)}`),
+      slimTask(await api.request('GET', `/lists/${encodeURIComponent(taskListId)}/tasks/${encodeURIComponent(taskId)}`)),
     ),
   );
 
@@ -185,7 +211,8 @@ export function buildServer(userId: string): McpServer {
         taskListId: listId,
         title: z.string().min(1),
         notes: z.string().optional().describe('Description / notes for the task'),
-        due: z.string().optional().describe('Due date, "YYYY-MM-DD" or RFC 3339'),
+        due: dueField.optional(),
+        deadline: deadlineField.optional(),
         parent: z.string().optional().describe('Parent task ID to create this as a subtask'),
         previous: z.string().optional().describe('Sibling task ID to insert after'),
       },
@@ -194,7 +221,12 @@ export function buildServer(userId: string): McpServer {
       slimTask(
         await api.request('POST', `/lists/${encodeURIComponent(a.taskListId)}/tasks`, {
           query: { parent: a.parent, previous: a.previous },
-          body: { title: a.title, notes: a.notes, due: normaliseDue(a.due) },
+          body: {
+            title: a.title,
+            notes: a.notes,
+            due: normaliseDue(a.due),
+            ...(a.deadline ? { deadline: toDeadline(a.deadline) } : {}),
+          },
         }),
       ),
     ),
@@ -205,13 +237,14 @@ export function buildServer(userId: string): McpServer {
     {
       title: 'Update task',
       description:
-        'Update fields of a task. Only the fields you pass are changed. Pass an empty string for notes/due to clear them.',
+        'Update fields of a task. Only the fields you pass are changed. Pass an empty string for notes, due or deadline to clear it.',
       inputSchema: {
         taskListId: listId,
         taskId,
         title: z.string().optional(),
         notes: z.string().optional(),
-        due: z.string().optional().describe('Due date, "YYYY-MM-DD" or RFC 3339; "" clears it'),
+        due: dueField.optional().describe('Scheduled date ("YYYY-MM-DD" or RFC 3339), not the deadline; "" clears it'),
+        deadline: deadlineField.optional().describe('Deadline date "YYYY-MM-DD"; "" clears it'),
         status: z.enum(['needsAction', 'completed']).optional(),
       },
       annotations: { idempotentHint: true },
@@ -221,6 +254,8 @@ export function buildServer(userId: string): McpServer {
       if (a.title !== undefined) body.title = a.title;
       if (a.notes !== undefined) body.notes = a.notes === '' ? null : a.notes;
       if (a.due !== undefined) body.due = a.due === '' ? null : normaliseDue(a.due);
+      // An empty Deadline object is how the API clears a deadline.
+      if (a.deadline !== undefined) body.deadline = a.deadline === '' ? {} : toDeadline(a.deadline);
       if (a.status !== undefined) {
         body.status = a.status;
         if (a.status === 'needsAction') body.completed = null;
